@@ -44,6 +44,85 @@ t "dispatcher is executable"     test -x "$REPO/dispatcher/90-mihomo-lan"
 ROWS=$(grep -vcE '^\s*(#|$)' "$REPO/hostels.tsv")
 t "hostels.tsv has entries ($ROWS)" test "$ROWS" -gt 10
 
+echo "── Tailscale LAN watcher ──"
+(
+  source "$REPO/dispatcher/90-mihomo-lan"
+  PASS=0; FAIL=0
+  fixture=$(mktemp -d)
+  trap 'rm -rf -- "$fixture"' EXIT
+  TAILSCALE_OPT_IN="$fixture/settings/tailscale-proxy-enabled"
+  TAILSCALE_DROP_IN="$fixture/tailscaled.service.d/90-mnnit-proxy.conf"
+  TAILSCALE_RUN_DIR="$fixture/run"
+  calls="$fixture/calls"
+  : > "$calls"
+  on_campus=true
+  mihomo_running=false
+  proxy_ready=true
+  tailscale_installed=false
+  reload_ok=true
+
+  campus_link() { [[ "$on_campus" == true ]]; }
+  mihomo_proxy_ready() { [[ "$proxy_ready" == true ]]; }
+  log() { :; }
+  systemctl() {
+    case "$*" in
+      'is-active --quiet mihomo') [[ "$mihomo_running" == true ]] ;;
+      'show --property=LoadState --value tailscaled.service')
+        if [[ "$tailscale_installed" == true ]]; then echo loaded; else echo not-found; fi
+        ;;
+      'start mihomo') echo 'mihomo start' >> "$calls"; mihomo_running=true ;;
+      'stop mihomo') echo 'mihomo stop' >> "$calls"; mihomo_running=false ;;
+      'daemon-reload') [[ "$reload_ok" == true ]] ;;
+      '--no-block try-restart tailscaled.service') echo 'tailscaled try-restart' >> "$calls" ;;
+      *) return 1 ;;
+    esac
+  }
+
+  t "ordinary campus plug starts Mihomo" main eth0 up
+  t "without opt-in only Mihomo is started" test "$(cat "$calls")" = 'mihomo start'
+  tf "opt-in requires tailscaled.service" main "" tailscale-on
+  tf "missing Tailscale leaves no opt-in" test -e "$TAILSCALE_OPT_IN"
+
+  tailscale_installed=true
+  on_campus=false
+  t "enable off campus is saved for next plug" main "" tailscale-on
+  t "opt-in is saved" test -f "$TAILSCALE_OPT_IN"
+  tf "enable off campus creates no override" test -e "$TAILSCALE_DROP_IN"
+
+  on_campus=true
+  proxy_ready=false
+  tf "no override before Mihomo is listening" main "" tailscale-sync
+  tf "a missing listener does not change the service" test -e "$TAILSCALE_DROP_IN"
+  proxy_ready=true
+  t "campus event applies the proxy once ready" main eth0 up
+  t "drop-in sets both HTTP and HTTPS proxy" grep -Fxq \
+    'Environment="HTTP_PROXY=http://127.0.0.1:7890" "HTTPS_PROXY=http://127.0.0.1:7890"' "$TAILSCALE_DROP_IN"
+  t "duplicate campus event succeeds" main eth0 connectivity-change
+  t "duplicate event does not restart Tailscale" test "$(grep -c '^tailscaled' "$calls")" -eq 1
+
+  on_campus=false
+  t "unplug stops Mihomo and restores Tailscale" main eth0 down
+  t "Mihomo stopped on unplug" test "$mihomo_running" = false
+  tf "campus override removed on unplug" test -e "$TAILSCALE_DROP_IN"
+  t "opt-in survives unplug" test -f "$TAILSCALE_OPT_IN"
+  t "unplug reloads the running service once" test "$(grep -c '^tailscaled' "$calls")" -eq 2
+
+  on_campus=true
+  t "replug reapplies the proxy automatically" main eth0 up
+  t "replug creates a fresh temporary override" test -f "$TAILSCALE_DROP_IN"
+  t "replug reloads the running service once" test "$(grep -c '^tailscaled' "$calls")" -eq 3
+
+  reload_ok=false
+  tf "disable reports a failed daemon-reload" main "" tailscale-off
+  tf "disable always clears opt-in" test -e "$TAILSCALE_OPT_IN"
+  tf "disable removes the override on disk" test -e "$TAILSCALE_DROP_IN"
+  reload_ok=true
+  t "next watcher event retries the pending reload" main eth0 connectivity-change
+  t "disable reloads once after recovery" test "$(grep -c '^tailscaled' "$calls")" -eq 4
+  tf "later LAN events do not re-enable the proxy" test -e "$TAILSCALE_DROP_IN"
+  [[ $FAIL -eq 0 ]]
+) || exit 1
+
 echo "── install.sh function tests ──"
 bash -s "$REPO" <<'FUNC'
 set -uo pipefail
@@ -228,6 +307,7 @@ echo "── --help completeness ──"
 t "install.sh --help shows last flag (--diagnose)"  bash -c "bash '$REPO/install.sh' --help | grep -q -- '--diagnose'"
 t "install.sh --help shows --tun-stack"             bash -c "bash '$REPO/install.sh' --help | grep -q -- '--tun-stack'"
 t "update.sh --help shows --tun-stack"              bash -c "bash '$REPO/update.sh' --help | grep -q -- '--tun-stack'"
+t "update.sh --help shows Tailscale opt-in"         bash -c "bash '$REPO/update.sh' --help | grep -q -- 'tailscale-on'"
 t "install rejects invalid --tun-stack"             bash -c "bash '$REPO/install.sh' --tun-stack nope 2>&1 | grep -q 'Invalid --tun-stack'"
 t "updater rejects invalid --tun-stack"             bash -c "bash '$REPO/update.sh' --tun-stack nope 2>&1 | grep -q 'Invalid --tun-stack'"
 

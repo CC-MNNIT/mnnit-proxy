@@ -35,6 +35,7 @@ readonly MIHOMO_PINNED_ARM64_SHA256="58896873736d28628f66de3677c8654fa0f18066252
 readonly DEFAULT_TUN_STACK="gvisor"
 readonly CAMPUS_ROUTE="172.31.0.0/16"
 readonly STATE_FILE="${MNNIT_STATE_FILE:-/opt/mnnit-proxy/state}"
+readonly LAN_WATCHER="/etc/NetworkManager/dispatcher.d/90-mihomo-lan"
 
 # Data files  -  local dir first, then fallback to downloaded (pipe mode)
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-.}")" 2>/dev/null && pwd || pwd)"
@@ -1241,7 +1242,7 @@ install_watcher() {
   fi
   log "Installing LAN watcher..."
   mkdir -p /etc/NetworkManager/dispatcher.d
-  install -m 755 -o root -g root "$DISPATCHER" /etc/NetworkManager/dispatcher.d/90-mihomo-lan
+  install -m 755 -o root -g root "$DISPATCHER" "$LAN_WATCHER"
   nmcli general reload 2>/dev/null || systemctl reload NetworkManager 2>/dev/null || true
   systemctl disable mihomo 2>/dev/null || true   # dispatcher owns start/stop now
   ok "LAN watcher installed  -  mihomo starts/stops automatically with campus LAN"
@@ -1616,6 +1617,11 @@ restore_nm_network() {
 # ---- uninstall ----
 uninstall() {
   log "Uninstalling mnnit-proxy..."
+  local watcher="$LAN_WATCHER"
+  [[ -f "$watcher" ]] || watcher=/opt/mnnit-proxy/90-mihomo-lan
+  if [[ -f "$watcher" ]]; then
+    bash "$watcher" "" tailscale-off || die "Could not remove the campus Tailscale proxy setting."
+  fi
   if [[ "$FLAG_YES" != true ]] && ! confirm "Restore DHCP (remove static IP)?" "y"; then
     :
   else
@@ -1626,7 +1632,7 @@ uninstall() {
   fi
   systemctl stop mihomo 2>/dev/null || true
   systemctl disable mihomo 2>/dev/null || true
-  rm -f /etc/NetworkManager/dispatcher.d/90-mihomo-lan
+  rm -f "$LAN_WATCHER"
   rm -rf /etc/mihomo
   rm -rf /opt/mnnit-proxy
   rm -rf /var/lib/mnnit-proxy
@@ -1683,6 +1689,9 @@ main_install() {
   # The watcher is installed after apply_ip, so explicitly reconcile once;
   # otherwise a fresh on-campus install can miss the only link-up event.
   reconcile_mihomo
+  if [[ -f "$LAN_WATCHER" ]]; then
+    bash "$LAN_WATCHER" "" tailscale-sync || warn "Could not update the campus Tailscale proxy setting."
+  fi
   local verification_ok=true
   verify || verification_ok=false
   self_install

@@ -3,21 +3,23 @@
 # Installed by mnnit-proxy install.sh - do not edit manually.
 # $1 = interface, $2 = action
 
-IFACE="$1"; ACTION="$2"
-[ "$IFACE" = "lo" ] && exit 0
-# Skip mihomo's own TUN interfaces to avoid event loops
-[[ "$IFACE" == Meta* || "$IFACE" == utun* || "$IFACE" == tun* ]] && exit 0
-log() { logger -t mihomo-lan "$*"; }
+TAILSCALE_OPT_IN=/opt/mnnit-proxy/tailscale-proxy-enabled
+TAILSCALE_RUN_DIR=/run/mnnit-proxy
+TAILSCALE_DROP_IN=/run/systemd/system/tailscaled.service.d/90-mnnit-proxy.conf
+MIHOMO_PROXY_PORT=7890
+
+log() { logger -t mihomo-lan -- "$*" 2>/dev/null || printf 'mihomo-lan: %s\n' "$*" >&2; }
 
 # Check if any physical interface is up with a campus (172.31.*) address.
 # Do not rely on the preferred default route: NetworkManager can temporarily
 # penalize the campus route by +20000 after a connectivity check, especially
 # while Wi-Fi is also connected.
 campus_link() {
+  local d i
   for d in /sys/class/net/*/; do
-    i=$(basename "$d")
-    [ "$i" = "lo" ] && continue
-    [[ "$i" == Meta* || "$i" == utun* || "$i" == tun* ]] && continue
+    i=${d%/}
+    i=${i##*/}
+    case "$i" in lo|Meta*|utun*|tun*|tailscale*) continue ;; esac
     [[ "$(cat "$d/carrier" 2>/dev/null)" == "1" ]] || continue
     if ip -4 -o addr show dev "$i" 2>/dev/null | awk '{print $4}' | grep -q '^172\.31\.'; then
       return 0
@@ -26,30 +28,113 @@ campus_link() {
   return 1
 }
 
-case "$ACTION" in
-  up|connectivity-change|dhcp4-change)
-    # connectivity-change/dhcp4-change fire without a link down/up - the
-    # campus_link check handles both directions safely (idempotent).
-    if campus_link; then
-      if systemctl is-active --quiet mihomo 2>/dev/null; then
-        exit 0  # already running - no duplicate starts/log noise
-      fi
-      log "campus address detected on $IFACE -> starting mihomo"
-      systemctl start mihomo || log "start failed"
-    else
-      log "$IFACE up but not on campus network -> stopping mihomo"
-      systemctl stop mihomo 2>/dev/null || true
+# systemd can report mihomo active before its loopback listener is ready.
+mihomo_proxy_ready() {
+  for _ in 1 2 3 4 5; do
+    if timeout 1 bash -c ': >/dev/tcp/127.0.0.1/"$1"' _ "$MIHOMO_PROXY_PORT" 2>/dev/null; then
+      return 0
     fi
-    ;;
-  down|pre-down)
-    if campus_link; then
-      log "$IFACE down but another campus link still active -> keeping mihomo"
+    sleep 1
+  done
+  return 1
+}
+
+sync_tailscale_proxy() (
+  local action=$1 pending="$TAILSCALE_RUN_DIR/tailscale-reload" load_state use_proxy=false staged proxy
+  [[ "$action" == tailscale-on || -f "$TAILSCALE_OPT_IN" || -f "$TAILSCALE_DROP_IN" || -f "$pending" ]] || return 0
+
+  # Updater actions and NetworkManager events may run at the same time.
+  mkdir -p "$TAILSCALE_RUN_DIR" || return 1
+  exec 9>"$TAILSCALE_RUN_DIR/tailscale.lock" || return 1
+  flock 9 || return 1
+
+  if [[ "$action" == tailscale-on ]]; then
+    load_state=$(systemctl show --property=LoadState --value tailscaled.service) || return 1
+    if [[ "$load_state" != loaded ]]; then
+      echo "Install Tailscale before enabling its campus proxy." >&2
+      return 1
+    fi
+    mkdir -p "${TAILSCALE_OPT_IN%/*}" && touch "$TAILSCALE_OPT_IN" || return 1
+  elif [[ "$action" == tailscale-off ]]; then
+    rm -f -- "$TAILSCALE_OPT_IN" || return 1
+  fi
+
+  if [[ -f "$TAILSCALE_OPT_IN" ]] && campus_link && systemctl is-active --quiet mihomo; then
+    load_state=$(systemctl show --property=LoadState --value tailscaled.service) || return 1
+    [[ "$load_state" == loaded ]] && use_proxy=true
+  fi
+
+  if [[ "$use_proxy" == true && ! -f "$TAILSCALE_DROP_IN" ]]; then
+    if ! mihomo_proxy_ready; then
+      echo "Mihomo's loopback proxy is not ready for Tailscale." >&2
+      return 1
+    fi
+    # The cable may have been pulled while waiting for the listener.
+    if campus_link && systemctl is-active --quiet mihomo; then
+      mkdir -p "${TAILSCALE_DROP_IN%/*}" && touch "$pending" || return 1
+      staged=$(mktemp "${TAILSCALE_DROP_IN}.XXXXXX") || return 1
+      proxy="http://127.0.0.1:$MIHOMO_PROXY_PORT"
+      if ! printf '[Service]\nEnvironment="HTTP_PROXY=%s" "HTTPS_PROXY=%s"\n' "$proxy" "$proxy" > "$staged" ||
+         ! mv -f -- "$staged" "$TAILSCALE_DROP_IN"; then
+        rm -f -- "$staged"
+        return 1
+      fi
+    fi
+  elif [[ "$use_proxy" == false && -f "$TAILSCALE_DROP_IN" ]]; then
+    touch "$pending" && rm -f -- "$TAILSCALE_DROP_IN" || return 1
+  fi
+
+  # If a reload or restart request failed, the next event retries it even
+  # though the file already reflects the current network state.
+  if [[ -f "$pending" ]]; then
+    systemctl daemon-reload || return 1
+    load_state=$(systemctl show --property=LoadState --value tailscaled.service) || return 1
+    if [[ "$load_state" == loaded ]]; then
+      systemctl --no-block try-restart tailscaled.service || return 1
+    fi
+    rm -f -- "$pending" || return 1
+    if [[ -f "$TAILSCALE_DROP_IN" ]]; then
+      log "Tailscale proxy enabled for campus LAN"
     else
-      if systemctl is-active --quiet mihomo 2>/dev/null; then
+      log "Tailscale restored to its normal proxy settings"
+    fi
+  fi
+)
+
+main() {
+  local iface=$1 action=$2
+  # Ignore tunnel changes caused by starting/stopping Mihomo or Tailscale.
+  case "$iface" in lo|Meta*|utun*|tun*|tailscale*) return 0 ;; esac
+
+  case "$action" in
+    tailscale-on|tailscale-off|tailscale-sync)
+      sync_tailscale_proxy "$action"
+      return
+      ;;
+    up|connectivity-change|dhcp4-change)
+      if campus_link; then
+        if ! systemctl is-active --quiet mihomo 2>/dev/null; then
+          log "campus address detected on $iface -> starting mihomo"
+          systemctl start mihomo || log "start failed"
+        fi
+      else
+        log "$iface up but not on campus network -> stopping mihomo"
+        systemctl stop mihomo 2>/dev/null || true
+      fi
+      ;;
+    down|pre-down)
+      if campus_link; then
+        log "$iface down but another campus link still active -> keeping mihomo"
+      elif systemctl is-active --quiet mihomo 2>/dev/null; then
         log "no campus link left -> stopping mihomo"
         systemctl stop mihomo
       fi
-    fi
-    ;;
-esac
-exit 0
+      ;;
+    *) return 0 ;;
+  esac
+  sync_tailscale_proxy tailscale-sync || log "could not update the Tailscale proxy setting"
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi

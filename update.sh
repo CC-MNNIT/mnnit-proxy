@@ -8,6 +8,8 @@
 #   sudo bash update.sh --action dhcp                      # restore DHCP + stop
 #   sudo bash update.sh --action status
 #   sudo bash update.sh --action watch                     # toggle LAN watcher
+#   sudo bash update.sh --action tailscale-on              # proxy Tailscale on campus LAN
+#   sudo bash update.sh --action tailscale-off             # restore normal Tailscale networking
 #
 # Flags:
 #   --hostel NAME      hostel name (exact or unique substring)
@@ -28,6 +30,8 @@ readonly DNS_SRV_LIST="172.31.100.6,172.31.100.7,172.31.100.8"
 readonly DEFAULT_TUN_STACK="gvisor"
 readonly CAMPUS_ROUTE="172.31.0.0/16"
 readonly STATE_FILE="${MNNIT_STATE_FILE:-/opt/mnnit-proxy/state}"
+readonly LAN_WATCHER="/etc/NetworkManager/dispatcher.d/90-mihomo-lan"
+readonly SAVED_WATCHER="/opt/mnnit-proxy/90-mihomo-lan"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-.}")" 2>/dev/null && pwd || pwd)"
 if [[ -f "$SCRIPT_DIR/hostels.tsv" && -f "$SCRIPT_DIR/config.template.yaml" ]]; then
@@ -867,6 +871,7 @@ reconcile_mihomo() {
     systemctl stop mihomo 2>/dev/null || true
     warn "mihomo left stopped until a campus link is active"
   fi
+  sync_watcher_tailscale
 }
 
 show_status() {
@@ -958,19 +963,64 @@ restore_dhcp() {
     warn "No connection profile found  -  set DHCP manually if needed."
   fi
   systemctl stop mihomo 2>/dev/null || true
+  sync_watcher_tailscale
   ok "mihomo stopped"
   echo -e "${Y}Run mnnit-proxy-update to restore your campus IP when you return.${N}"
 }
 
+watcher_source() {
+  if [[ -f "$SCRIPT_DIR/dispatcher/90-mihomo-lan" ]]; then
+    printf '%s\n' "$SCRIPT_DIR/dispatcher/90-mihomo-lan"
+  elif [[ -f "$SAVED_WATCHER" ]]; then
+    printf '%s\n' "$SAVED_WATCHER"
+  fi
+}
+
+sync_watcher_tailscale() {
+  if [[ -f "$LAN_WATCHER" ]]; then
+    bash "$LAN_WATCHER" "" tailscale-sync || warn "Could not update the campus Tailscale proxy setting."
+  fi
+}
+
+enable_tailscale_proxy() {
+  detect_backend
+  if [[ "$NET_BACKEND" != networkmanager || ! -f "$LAN_WATCHER" ]]; then
+    die "Tailscale campus proxy needs the NetworkManager LAN watcher. Enable it with --action watch first."
+  fi
+
+  local src
+  src=$(watcher_source)
+  [[ -n "$src" ]] || die "LAN watcher source not found. Re-run the installer."
+  if [[ "$src" != "$SAVED_WATCHER" ]]; then
+    # Upgrade the watcher and its offline controls without reapplying the room IP.
+    install -D -m 755 -o root -g root "$src" "$SAVED_WATCHER"
+    install -D -m 755 -o root -g root "$SCRIPT_DIR/update.sh" /opt/mnnit-proxy/update.sh
+  fi
+  if ! cmp -s "$src" "$LAN_WATCHER"; then
+    install -m 755 -o root -g root "$src" "$LAN_WATCHER"
+  fi
+
+  bash "$LAN_WATCHER" "" tailscale-on || die "Could not apply the campus Tailscale proxy setting."
+  ok "Tailscale will use Mihomo when connected to campus LAN."
+}
+
+disable_tailscale_proxy() {
+  local watcher="$LAN_WATCHER"
+  [[ -f "$watcher" ]] || watcher=$(watcher_source)
+  if [[ -n "$watcher" ]]; then
+    bash "$watcher" "" tailscale-off || die "Could not remove the campus Tailscale proxy setting."
+  fi
+}
+
 toggle_watcher() {
-  local file=/etc/NetworkManager/dispatcher.d/90-mihomo-lan
   if [[ "$NET_BACKEND" != "networkmanager" ]]; then
     warn "LAN watcher needs NetworkManager, which is not active on this system."
     return 0
   fi
-  if [[ -f "$file" ]]; then
+  if [[ -f "$LAN_WATCHER" ]]; then
     if confirm "LAN watcher is INSTALLED. Remove it?" "n"; then
-      rm -f "$file"
+      disable_tailscale_proxy
+      rm -f "$LAN_WATCHER"
       nmcli general reload 2>/dev/null || true
       systemctl enable mihomo 2>/dev/null || true
       reconcile_mihomo
@@ -978,15 +1028,11 @@ toggle_watcher() {
     fi
   else
     if confirm "LAN watcher is NOT installed. Install it (auto start/stop with LAN)?" "y"; then
-      local src=""
-      if [[ -f "$SCRIPT_DIR/dispatcher/90-mihomo-lan" ]]; then
-        src="$SCRIPT_DIR/dispatcher/90-mihomo-lan"
-      elif [[ -f /opt/mnnit-proxy/90-mihomo-lan ]]; then
-        src="/opt/mnnit-proxy/90-mihomo-lan"
-      fi
+      local src
+      src=$(watcher_source)
       if [[ -n "$src" ]]; then
         mkdir -p /etc/NetworkManager/dispatcher.d
-        install -m 755 -o root -g root "$src" "$file"
+        install -m 755 -o root -g root "$src" "$LAN_WATCHER"
         nmcli general reload 2>/dev/null || true
         systemctl disable mihomo 2>/dev/null || true
         reconcile_mihomo
@@ -1041,7 +1087,7 @@ parse_flags() {
       --interface)  [[ $# -lt 2 ]] && die "--interface needs a value"; FLAG_INTERFACE="$2"; shift 2 ;;
       --tun-stack)  [[ $# -lt 2 ]] && die "--tun-stack needs a value"; FLAG_TUN_STACK="$2"; shift 2 ;;
       --non-interactive) FLAG_YES=true; shift ;;
-      -h|--help)    sed -n "2,19p" "${BASH_SOURCE[0]:-$0}"; exit 0 ;;
+      -h|--help)    sed -n "2,21p" "${BASH_SOURCE[0]:-$0}"; exit 0 ;;
       *)            die "Unknown flag: $1" ;;
     esac
   done
@@ -1077,6 +1123,14 @@ main() {
     fi
     die "This script needs root. Run with sudo."
   fi
+  case "$ACTION" in
+    tailscale-on) enable_tailscale_proxy; return ;;
+    tailscale-off)
+      disable_tailscale_proxy
+      ok "Campus Tailscale proxy disabled."
+      return
+      ;;
+  esac
   preflight
   case "$ACTION" in
     change-ip)
@@ -1095,7 +1149,7 @@ main() {
         menu
       fi
       ;;
-    *) die "Unknown action: $ACTION (use change-ip|dhcp|status|watch)" ;;
+    *) die "Unknown action: $ACTION (use change-ip|dhcp|status|watch|tailscale-on|tailscale-off)" ;;
   esac
 }
 

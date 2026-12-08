@@ -33,6 +33,27 @@ installer cannot identify the campus cable unambiguously.
 - `mnnit-proxy-update`  -  change hostel/IP, restore DHCP, toggle LAN auto-watch
 - Re-run `install.sh`  -  shows a menu (install / update / diagnose / uninstall)
 
+### Tailscale on campus LAN
+
+If you already use Tailscale and have the NetworkManager LAN watcher enabled,
+opt in once:
+
+```bash
+mnnit-proxy-update --action tailscale-on
+```
+
+To enable it from a newer checkout on an existing installation, run
+`sudo bash update.sh --action tailscale-on` from that checkout. This updates
+the watcher and offline updater without reapplying your room IP.
+
+The watcher adds a temporary proxy setting for `tailscaled` when Mihomo is ready
+on campus LAN. It removes the setting when you unplug, and restarts the running
+Tailscale daemon only when the setting changes. Your login and MagicDNS settings
+stay intact. Tailscale can use DERP relays on campus where direct UDP is unavailable.
+
+To opt out, run `mnnit-proxy-update --action tailscale-off`. Removing the LAN
+watcher or uninstalling also clears the setting.
+
 ## What won't work
 
 | Feature | Why | Alternative |
